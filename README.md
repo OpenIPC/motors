@@ -27,6 +27,16 @@ map, half-step phase table and per-axis config were reverse-engineered from the
 stock firmware (`motor.ko`/`gpioStep.ko`). The lens is fixed — no motorized
 zoom/focus on this model.
 
+## XM MX2208A pan/tilt and IR-cut
+
+[`xm-mx2208a`](xm-mx2208a/) drives the two steppers and the IR-cut filter that
+XM cameras put behind an MX2208A clocked over three GPIOs (XmMotor's
+`g_useI2c=2` mode) -- first the GK7201V300 G2-WR-V robot camera. No vendor
+kernel module, so it runs under OpenIPC; it also answers as `gpio-motors` for
+the WebUI and follows majestic's day/night with the IR-cut. Protocol, step
+table and IR-cut polarity were read from the stock `XmMotor.ko`, `libXmDvr`
+and app.
+
 ## Bit-banged Pelco-D sender (HI3516D_N81820)
 
 [`pelco-bb`](pelco-bb/) sends Pelco-D frames on the Xiongmai HI3516D_N81820's

@@ -134,7 +134,7 @@ jobs:
           }
 
           # ARM targets: Xiongmai, HiSilicon, and SigmaStar SoCs.
-          for t in xm-kmotor xm-uart camhi-motor i2c-motor zenointel-sd2n4g ms41908-lens pelco-bb; do
+          for t in xm-kmotor xm-uart camhi-motor i2c-motor zenointel-sd2n4g ms41908-lens pelco-bb xm-mx2208a; do
             build arm-linux-gnueabihf-gcc "$t" "$t/main.c"
           done
           # Both of these link pow(); glibc keeps it in libm (the musl
@@ -154,6 +154,15 @@ jobs:
           else
             echo "FAIL  motorsd (native tests)"
             echo "::error::motorsd failed to build or test"
+            rc=1
+          fi
+
+          # xm-mx2208a decodes its own GPIO writes on a fake sysfs.
+          if make -C xm-mx2208a test; then
+            echo "PASS  xm-mx2208a (native tests)"
+          else
+            echo "FAIL  xm-mx2208a (native tests)"
+            echo "::error::xm-mx2208a failed to build or test"
             rc=1
           fi
 
