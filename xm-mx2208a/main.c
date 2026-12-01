@@ -41,7 +41,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -55,6 +58,12 @@
 #define GPIO_ROOT "/sys/class/gpio"
 #endif
 
+/* homing distance for an axis configured with no limit (max 0) */
+#define PAN_FALLBACK 4096
+#define TILT_FALLBACK 1024
+/* bound for any step count, position or period taken from the command line */
+#define ARG_MAX_ABS 1000000
+
 static const unsigned char HALFSTEP[8] = {
 	0x08, 0x0c, 0x04, 0x06, 0x02, 0x03, 0x01, 0x09
 };
@@ -66,11 +75,12 @@ static struct {
 } cfg = { -1, -1, -1, 0, 0, 0, 0, 2000, 1, 150 };
 
 /* position in half-steps and the coil phase of each axis */
-static struct {
+struct position {
 	int x, y, px, py;
-} pos;
+};
+static struct position pos;
 
-static int fd_clk = -1, fd_data = -1, fd_latch = -1;
+static int fd_clk = -1, fd_data = -1, fd_latch = -1, fd_pos = -1;
 static volatile sig_atomic_t stop;
 
 static void on_stop(int sig)
@@ -133,19 +143,28 @@ static int load_config(void)
 	return 0;
 }
 
+
+/* A number from the command line, clamped to [lo, hi]; junk reads as 0. */
+static long num(const char *s, long lo, long hi)
+{
+	long v = strtol(s, NULL, 10);
+
+	return v < lo ? lo : v > hi ? hi : v;
+}
+
 /* -------------------------------------------------------------- gpio */
 
 static int gpio_out(int gpio)
 {
-	char path[256], num[16];
+	char path[256], nr[16];
 	int fd;
 
 	snprintf(path, sizeof(path), GPIO_ROOT "/gpio%d", gpio);
 	if (access(path, F_OK)) {
 		fd = open(GPIO_ROOT "/export", O_WRONLY);
 		if (fd >= 0) {
-			snprintf(num, sizeof(num), "%d", gpio);
-			if (write(fd, num, strlen(num)) < 0)
+			snprintf(nr, sizeof(nr), "%d", gpio);
+			if (write(fd, nr, strlen(nr)) < 0)
 				perror("mx2208a: export");
 			close(fd);
 		}
@@ -160,16 +179,20 @@ static int gpio_out(int gpio)
 	}
 	close(fd);
 	snprintf(path, sizeof(path), GPIO_ROOT "/gpio%d/value", gpio);
-	return open(path, O_WRONLY);
+	return open(path, O_WRONLY | O_CLOEXEC);
 }
 
-static void put(int fd, int v)
+static int put(int fd, int v)
 {
 #ifdef MX2208A_TRACE
-	fprintf(stderr, "%d=%d\n", fd, !!v);
+	fprintf(stderr, "%s=%d\n", fd == fd_clk ? "clk" :
+		fd == fd_data ? "data" : "latch", !!v);
 #endif
-	if (pwrite(fd, v ? "1" : "0", 1, 0) != 1)
+	if (pwrite(fd, v ? "1" : "0", 1, 0) != 1) {
 		perror("mx2208a: gpio");
+		return -1;
+	}
+	return 0;
 }
 
 static int gpio_open(void)
@@ -180,46 +203,101 @@ static int gpio_open(void)
 	return fd_clk < 0 || fd_data < 0 || fd_latch < 0 ? -1 : 0;
 }
 
-/* One 10-bit word into the chip, as MX2208A_control() sends it. */
-static void send_word(unsigned w)
+/*
+ * One 10-bit word into the chip, as MX2208A_control() sends it. On a failed
+ * write it gives up before raising the latch, so the chip keeps the word it
+ * had.
+ */
+static int send_word(unsigned w)
 {
 	int i;
 
-	put(fd_clk, 0);
-	put(fd_latch, 0);
+	if (put(fd_clk, 0) || put(fd_latch, 0))
+		return -1;
 	for (i = 0; i < 10; i++) {
-		put(fd_data, w & 1);
+		if (put(fd_data, w & 1))
+			return -1;
 		w >>= 1;
-		put(fd_clk, 1);
-		put(fd_clk, 0);
+		if (put(fd_clk, 1) || put(fd_clk, 0))
+			return -1;
 	}
-	put(fd_latch, 1);
+	return put(fd_latch, 1);
 }
 
 /* ---------------------------------------------------------- position */
 
+/*
+ * The position file is also the lock that serialises every run touching
+ * the chip or the position, follow's IR-cut pulses included. It is opened
+ * without following a link and must be a regular file of our own, so a
+ * link or a stranger's file planted at the path is refused.
+ */
+static int pos_open(void)
+{
+	struct stat st;
+
+	fd_pos = open(POSFILE, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (fd_pos < 0) {
+		fprintf(stderr, "mx2208a: %s: %s\n", POSFILE, strerror(errno));
+		return -1;
+	}
+	if (fstat(fd_pos, &st) || !S_ISREG(st.st_mode) ||
+	    st.st_uid != geteuid()) {
+		fprintf(stderr, "mx2208a: %s: not a regular file of ours\n",
+			POSFILE);
+		close(fd_pos);
+		fd_pos = -1;
+		return -1;
+	}
+	return 0;
+}
+
+static int lock(int how)
+{
+	while (flock(fd_pos, how))
+		if (errno != EINTR) {
+			perror("mx2208a: lock");
+			return -1;
+		}
+	return 0;
+}
+
 static void pos_load(void)
 {
-	FILE *f = fopen(POSFILE, "r");
+	char buf[128];
+	ssize_t n = pread(fd_pos, buf, sizeof(buf) - 1, 0);
 
 	memset(&pos, 0, sizeof(pos));
-	if (f) {
-		if (fscanf(f, "%d %d %d %d", &pos.x, &pos.y, &pos.px, &pos.py) != 4)
+	if (n > 0) {
+		buf[n] = 0;
+		if (sscanf(buf, "%d %d %d %d", &pos.x, &pos.y, &pos.px,
+			   &pos.py) != 4)
 			memset(&pos, 0, sizeof(pos));
-		fclose(f);
 	}
 	pos.px &= 7;
 	pos.py &= 7;
 }
 
-static void pos_save(void)
+static int pos_save(void)
 {
-	FILE *f = fopen(POSFILE, "w");
+	char buf[128];
+	int n = snprintf(buf, sizeof(buf), "%d %d %d %d\n", pos.x, pos.y,
+			 pos.px, pos.py);
 
-	if (f) {
-		fprintf(f, "%d %d %d %d\n", pos.x, pos.y, pos.px, pos.py);
-		fclose(f);
+	if (pwrite(fd_pos, buf, n, 0) != n || ftruncate(fd_pos, n)) {
+		fprintf(stderr, "mx2208a: %s: %s\n", POSFILE, strerror(errno));
+		return -1;
 	}
+	return 0;
+}
+
+/* Open and lock the position file and read it: how is LOCK_SH or LOCK_EX. */
+static int begin(int how)
+{
+	if (pos_open() || lock(how))
+		return -1;
+	pos_load();
+	return 0;
 }
 
 static void sleep_us(long us)
@@ -230,108 +308,194 @@ static void sleep_us(long us)
 		;
 }
 
+/* d clamped so that p + d stays within 0..max; max 0 is no limit. */
+static long long clamp(int p, long long d, int max)
+{
+	if (max > 0) {
+		if (p + d > max)
+			d = max - p;
+		if (p + d < 0)
+			d = -p;
+	}
+	return d;
+}
+
 /*
  * Step both axes together, one half-step each per period, clamped to the
  * configured travel unless free is set (homing runs into the stops on
- * purpose).
+ * purpose). Only latched steps count towards the position, which is saved
+ * either way. Returns 0 when the whole move was made, 1 when a signal cut
+ * it short, -1 when a GPIO write failed.
  */
-static void move(int dx, int dy, long step_us, int free)
+static int move(long long dx, long long dy, long step_us, int free)
 {
-	if (!free) {
-		if (cfg.pan_max > 0) {
-			if (pos.x + dx > cfg.pan_max)
-				dx = cfg.pan_max - pos.x;
-			if (pos.x + dx < 0)
-				dx = -pos.x;
-		}
-		if (cfg.tilt_max > 0) {
-			if (pos.y + dy > cfg.tilt_max)
-				dy = cfg.tilt_max - pos.y;
-			if (pos.y + dy < 0)
-				dy = -pos.y;
-		}
-	}
-	while ((dx || dy) && !stop) {
-		unsigned w = 0;
+	int rc = 0;
 
+	if (!free) {
+		dx = clamp(pos.x, dx, cfg.pan_max);
+		dy = clamp(pos.y, dy, cfg.tilt_max);
+	}
+	while (dx || dy) {
+		struct position next = pos;
+		unsigned w = 0;
+		int sx = 0, sy = 0;
+
+		if (stop) {
+			rc = 1;
+			break;
+		}
 		/* only an axis that is moving has its coils on, as XmMotor
 		 * releases the other (motor_off_x/y write its field 0) */
 		if (dx) {
-			int s = dx > 0 ? 1 : -1;
-
-			pos.px = (pos.px + (cfg.pan_invert ? -s : s) + 8) & 7;
-			pos.x += s;
-			dx -= s;
-			w |= HALFSTEP[pos.px];
+			sx = dx > 0 ? 1 : -1;
+			next.px = (next.px + (cfg.pan_invert ? -sx : sx) + 8) & 7;
+			next.x += sx;
+			w |= HALFSTEP[next.px];
 		}
 		if (dy) {
-			int s = dy > 0 ? 1 : -1;
-
-			pos.py = (pos.py + (cfg.tilt_invert ? -s : s) + 8) & 7;
-			pos.y += s;
-			dy -= s;
-			w |= HALFSTEP[pos.py] << 4;
+			sy = dy > 0 ? 1 : -1;
+			next.py = (next.py + (cfg.tilt_invert ? -sy : sy) + 8) & 7;
+			next.y += sy;
+			w |= HALFSTEP[next.py] << 4;
 		}
-		send_word(w);
+		if (send_word(w)) {
+			rc = -1;
+			break;
+		}
+		pos = next;
+		dx -= sx;
+		dy -= sy;
 		sleep_us(step_us);
 	}
-	send_word(0);
-	pos_save();
+	if (send_word(0) && !rc)
+		rc = -1;
+	if (pos_save() && !rc)
+		rc = -1;
+	return rc;
 }
 
-static void ircut(int v)
+/*
+ * Past both stops from wherever the head is, then the middle. An axis
+ * with no limit (max 0) is run back PAN_FALLBACK or TILT_FALLBACK
+ * half-steps and centred at half that. The origin is set only once the
+ * run into the stops has finished.
+ */
+static int home(long step_us)
 {
-	send_word((unsigned)v << 8);
-	sleep_us(cfg.ircut_ms * 1000L);
-	send_word(0);
+	int pan = cfg.pan_max > 0 ? cfg.pan_max : PAN_FALLBACK;
+	int tilt = cfg.tilt_max > 0 ? cfg.tilt_max : TILT_FALLBACK;
+	int rc = move(-pan, -tilt, step_us, 1);
+
+	if (rc) {
+		fprintf(stderr, "mx2208a: homing %s, origin not set\n",
+			rc > 0 ? "interrupted" : "failed");
+		return 1;
+	}
+	pos.x = pos.y = 0;
+	return move(pan / 2, tilt / 2, step_us, 0) ? 1 : 0;
+}
+
+static int ircut(int v)
+{
+	int rc = send_word((unsigned)v << 8);
+
+	if (!rc)
+		sleep_us(cfg.ircut_ms * 1000L);
+	if (send_word(0))
+		rc = -1;
+	return rc ? 1 : 0;
 }
 
 /* ------------------------------------------------------------ follow */
 
-/* night_enabled from majestic's /metrics on localhost: 1, 0, or -1. */
+static long now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000;
+}
+
+/*
+ * night_enabled from majestic's /metrics on localhost: 1, 0, or -1 when it
+ * cannot be had within METRICS_MS, so a stalled server costs one sample.
+ */
+#define METRICS_MS 3000
 static int night_enabled(void)
 {
 	static const char req[] =
 		"GET /metrics HTTP/1.0\r\nHost: localhost\r\n\r\n";
 	struct sockaddr_in sa = { 0 };
+	struct timeval tv = { 1, 0 };
 	static char buf[16384];
+	long deadline = now_ms() + METRICS_MS;
 	size_t n = 0;
 	ssize_t r;
-	char *p;
+	char *p = NULL;
 	int s;
 
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons(80);
 	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	s = socket(AF_INET, SOCK_STREAM, 0);
+	s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (s < 0)
 		return -1;
+	/* each connect, write and read gives up after a second */
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) ||
 	    write(s, req, sizeof(req) - 1) != sizeof(req) - 1) {
 		close(s);
 		return -1;
 	}
-	while (n < sizeof(buf) - 1 &&
-	       (r = read(s, buf + n, sizeof(buf) - 1 - n)) > 0)
+	buf[0] = 0;
+	while (n < sizeof(buf) - 1 && !stop && now_ms() < deadline) {
+		r = read(s, buf + n, sizeof(buf) - 1 - n);
+		if (r <= 0)
+			break;
 		n += r;
+		buf[n] = 0;
+		/* done once the whole line is in */
+		p = strstr(buf, "\nnight_enabled ");
+		if (p && strchr(p + 1, '\n'))
+			break;
+		p = NULL;
+	}
 	close(s);
-	buf[n] = 0;
-	p = strstr(buf, "\nnight_enabled ");
+	if (!p)
+		p = strstr(buf, "\nnight_enabled ");
 	return p ? atoi(p + 15) != 0 : -1;
+}
+
+/* Each IR-cut pulse takes the lock, so it never interleaves with a move. */
+static int follow_pulse(int v)
+{
+	int rc;
+
+	if (lock(LOCK_EX))
+		return 1;
+	rc = ircut(v);
+	lock(LOCK_UN);
+	return rc;
 }
 
 static int follow(void)
 {
-	int last = -1, v;
+	int last, v;
 
-	ircut(cfg.ircut_day);
+	if (pos_open() || lock(LOCK_EX))
+		return 1;
+	v = gpio_open();
+	lock(LOCK_UN);
+	if (v)
+		return 1;
+	follow_pulse(cfg.ircut_day);
 	last = 0;
 	while (!stop) {
 		v = night_enabled();
-		if (v >= 0 && v != last) {
-			ircut(v ? 3 - cfg.ircut_day : cfg.ircut_day);
+		if (v >= 0 && v != last &&
+		    !follow_pulse(v ? 3 - cfg.ircut_day : cfg.ircut_day))
 			last = v;
-		}
 		sleep_us(2000000);
 	}
 	return 0;
@@ -368,7 +532,8 @@ static void json(int with_max)
  */
 static int ptz_options(int argc, char **argv)
 {
-	int c, dir = 0, speed = 5, x = 100, y = 100, have_x = 0, have_y = 0;
+	int c, dir = 0, speed = 5, have_x = 0, have_y = 0, rc = 0;
+	long x = 100, y = 100;
 	long step_us;
 
 	while ((c = getopt(argc, argv, "d:s:x:y:ji")) != -1) {
@@ -380,15 +545,17 @@ static int ptz_options(int argc, char **argv)
 			speed = atoi(optarg);
 			break;
 		case 'x':
-			x = atoi(optarg);
+			x = num(optarg, -ARG_MAX_ABS, ARG_MAX_ABS);
 			have_x = 1;
 			break;
 		case 'y':
-			y = atoi(optarg);
+			y = num(optarg, -ARG_MAX_ABS, ARG_MAX_ABS);
 			have_y = 1;
 			break;
 		case 'j':
 		case 'i':
+			if (begin(LOCK_SH))
+				return 1;
 			json(c == 'i');
 			return 0;
 		default:
@@ -404,49 +571,69 @@ static int ptz_options(int argc, char **argv)
 	 * times slower */
 	step_us = cfg.step_us * 5L / speed;
 
+	if (!strchr("lrudghtbs", dir ? dir : '?')) {
+		usage();
+		return 1;
+	}
+	if (begin(LOCK_EX))
+		return 1;
 	if (dir == 'h') {
 		if (have_x)
 			pos.x = x;
 		if (have_y)
 			pos.y = y;
-		pos_save();
-		return 0;
+		return pos_save() ? 1 : 0;
 	}
 	if (gpio_open())
 		return 1;
 	switch (dir) {
 	case 'l':
-		move(-x, 0, step_us, 0);
+		rc = move(-x, 0, step_us, 0);
 		break;
 	case 'r':
-		move(x, 0, step_us, 0);
+		rc = move(x, 0, step_us, 0);
 		break;
 	case 'u':
-		move(0, y, step_us, 0);
+		rc = move(0, y, step_us, 0);
 		break;
 	case 'd':
-		move(0, -y, step_us, 0);
+		rc = move(0, -y, step_us, 0);
 		break;
 	case 'g':
-		move(have_x ? x : 0, have_y ? y : 0, step_us, 0);
+		rc = move(have_x ? x : 0, have_y ? y : 0, step_us, 0);
 		break;
 	case 't':
-		move(have_x ? x - pos.x : 0, have_y ? y - pos.y : 0, step_us, 0);
+		rc = move(have_x ? (long long)x - pos.x : 0,
+			  have_y ? (long long)y - pos.y : 0, step_us, 0);
 		break;
 	case 'b':
-		move(-(cfg.pan_max ? cfg.pan_max : 4096),
-		     -(cfg.tilt_max ? cfg.tilt_max : 1024), step_us, 1);
-		pos.x = pos.y = 0;
-		move(cfg.pan_max / 2, cfg.tilt_max / 2, step_us, 0);
-		break;
+		return home(step_us);
 	case 's':
-		send_word(0);
+		rc = send_word(0);
 		break;
-	default:
-		usage();
+	}
+	return rc ? 1 : 0;
+}
+
+/* The WebUI's interface, through a gpio-motors link: PAN TILT DELAY_MS. */
+static int gpio_motors(int argc, char **argv, const char *self)
+{
+	long ms;
+
+	if (argc == 2 && !strcmp(argv[1], "status")) {
+		printf("pan+  none\npan-  none\ntilt+ none\ntilt- none\n");
+		return 0;
+	}
+	if (argc != 4) {
+		fprintf(stderr, "Usage: %s <pan steps> <tilt steps> <delay (ms)>\n", self);
 		return 1;
 	}
-	return 0;
+	if (begin(LOCK_EX) || gpio_open())
+		return 1;
+	ms = num(argv[3], 0, ARG_MAX_ABS);
+	return move(num(argv[1], -ARG_MAX_ABS, ARG_MAX_ABS),
+		    num(argv[2], -ARG_MAX_ABS, ARG_MAX_ABS),
+		    ms > 0 ? ms * 1000L : cfg.step_us, 0) ? 1 : 0;
 }
 
 int main(int argc, char **argv)
@@ -461,62 +648,43 @@ int main(int argc, char **argv)
 
 	if (load_config())
 		return 1;
-	pos_load();
 
+	/* before the options: a negative PAN is not an option */
+	if (!strcmp(self, "gpio-motors"))
+		return gpio_motors(argc, argv, self);
+	if (cmd[0] == '-')
+		return ptz_options(argc, argv);
+	if (!strcmp(cmd, "follow"))
+		return follow();
 	if (!strcmp(cmd, "pos")) {
+		if (begin(LOCK_SH))
+			return 1;
 		printf("pan %d/%d tilt %d/%d\n", pos.x, cfg.pan_max, pos.y,
 		       cfg.tilt_max);
 		return 0;
 	}
-	if (cmd[0] == '-')
-		return ptz_options(argc, argv);
-	if (gpio_open())
+	if (!(!strcmp(cmd, "ircut") && argc == 3) &&
+	    !(!strcmp(cmd, "move") && argc >= 4) &&
+	    strcmp(cmd, "home") && strcmp(cmd, "off")) {
+		usage();
+		return 1;
+	}
+	if (begin(LOCK_EX) || gpio_open())
 		return 1;
 
-	/* the WebUI's gpio-motors interface: PAN TILT DELAY_MS */
-	if (!strcmp(self, "gpio-motors")) {
-		if (argc == 2 && !strcmp(cmd, "status")) {
-			printf("pan+  none\npan-  none\ntilt+ none\ntilt- none\n");
-			return 0;
-		}
-		if (argc != 4) {
-			fprintf(stderr, "Usage: %s <pan steps> <tilt steps> <delay (ms)>\n", self);
-			return 1;
-		}
-		move(atoi(argv[1]), atoi(argv[2]),
-		     atoi(argv[3]) > 0 ? atoi(argv[3]) * 1000L : cfg.step_us, 0);
-		return 0;
-	}
-
-	if (!strcmp(cmd, "ircut") && argc == 3) {
+	if (!strcmp(cmd, "ircut")) {
 		if (!strcmp(argv[2], "day"))
-			ircut(cfg.ircut_day);
-		else if (!strcmp(argv[2], "night"))
-			ircut(3 - cfg.ircut_day);
-		else
-			send_word(0);
-		return 0;
+			return ircut(cfg.ircut_day);
+		if (!strcmp(argv[2], "night"))
+			return ircut(3 - cfg.ircut_day);
+		return send_word(0) ? 1 : 0;
 	}
-	if (!strcmp(cmd, "move") && argc >= 4) {
-		move(atoi(argv[2]), atoi(argv[3]),
-		     argc > 4 ? atol(argv[4]) : cfg.step_us, 0);
-		return 0;
-	}
-	if (!strcmp(cmd, "home")) {
-		/* past both stops from wherever the head is, then the middle */
-		move(-(cfg.pan_max ? cfg.pan_max : 4096),
-		     -(cfg.tilt_max ? cfg.tilt_max : 1024), cfg.step_us, 1);
-		pos.x = pos.y = 0;
-		move(cfg.pan_max / 2, cfg.tilt_max / 2, cfg.step_us, 0);
-		return 0;
-	}
-	if (!strcmp(cmd, "off")) {
-		send_word(0);
-		return 0;
-	}
-	if (!strcmp(cmd, "follow"))
-		return follow();
-
-	usage();
-	return 1;
+	if (!strcmp(cmd, "move"))
+		return move(num(argv[2], -ARG_MAX_ABS, ARG_MAX_ABS),
+			    num(argv[3], -ARG_MAX_ABS, ARG_MAX_ABS),
+			    argc > 4 ? num(argv[4], 0, ARG_MAX_ABS) :
+				       cfg.step_us, 0) ? 1 : 0;
+	if (!strcmp(cmd, "home"))
+		return home(cfg.step_us);
+	return send_word(0) ? 1 : 0;	/* off */
 }

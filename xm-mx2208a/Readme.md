@@ -56,10 +56,21 @@ position as `xm-kmotor` does (`status`, `xpos`, `ypos`, and with `-i` `xmax`,
 `ymax`).
 
 Every run ends with the word at 0: no coil is left energised. The position
-is kept in `/tmp/mx2208a.pos`; `home` makes it absolute.
+is kept in `/tmp/mx2208a.pos`; `home` makes it absolute. That file is opened
+without following a link and must be a regular file owned by the user running
+the tool. It is also a lock: runs that touch the chip take turns, so a second
+move (or `off`, `-d s`) waits for the one in progress, and `follow` takes it for
+each IR-cut pulse. A move stopped by a signal, or by a failed GPIO write, saves
+the steps it latched and exits 1.
+
+`home` (and `-d b`) runs each axis back by its `*_max` -- 4096 pan and 1024
+tilt half-steps for an axis set to 0 -- then forward by half that. The origin
+is set only when the run back finishes; an interrupted `home` exits 1 and
+leaves the position relative.
 
 `follow` reads `night_enabled` from majestic's `/metrics` on localhost every
-two seconds and moves the filter when it changes.
+two seconds and moves the filter when it changes; a request that takes longer
+than three seconds counts as a missed sample.
 
 ## Configuration: `/etc/mx2208a.conf`
 
