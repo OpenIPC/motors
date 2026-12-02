@@ -18,6 +18,7 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <sys/un.h>
+#include <limits.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -173,7 +174,9 @@ static int json_bool_val(struct json_object *request, const char *key, bool *res
 }
 
 static void load_default_speeds(struct daemon_state *state) {
-    unsigned pt_def = !strcmp(state->caps.name, "anjoy") ? 20U : 63U;
+    unsigned pt_def = !strcmp(state->caps.name, "anjoy") ? 20U
+                    : !strcmp(state->caps.name, "pelcod") ? 32U
+                                                          : 63U;
     for (unsigned i = 0; i < MOTORS_AXIS_COUNT; ++i) state->default_speed[i] = 63U;
     state->default_speed[MOTORS_AXIS_PAN] = pt_def;
     state->default_speed[MOTORS_AXIS_TILT] = pt_def;
@@ -183,9 +186,9 @@ static void load_default_speeds(struct daemon_state *state) {
     char line[128];
     while (fgets(line, sizeof(line), f)) {
         unsigned v = 0;
-        if (sscanf(line, "pan_speed=%u", &v) == 1 && v >= 1 && v <= 63)
+        if (sscanf(line, " pan_speed = %u", &v) == 1 && v >= 1 && v <= 63)
             state->default_speed[MOTORS_AXIS_PAN] = v;
-        else if (sscanf(line, "tilt_speed=%u", &v) == 1 && v >= 1 && v <= 63)
+        else if (sscanf(line, " tilt_speed = %u", &v) == 1 && v >= 1 && v <= 63)
             state->default_speed[MOTORS_AXIS_TILT] = v;
     }
     fclose(f);
@@ -236,7 +239,7 @@ static bool axis_effective_bounds(const struct daemon_state *state, enum motors_
             if (state->hard_limit_max_ms[axis] < hi) hi = state->hard_limit_max_ms[axis];
         }
     }
-    if (!has || lo > hi) return false;
+    if (!has) return false;
     *out_min = lo;
     *out_max = hi;
     return true;
@@ -244,39 +247,48 @@ static bool axis_effective_bounds(const struct daemon_state *state, enum motors_
 
 static long clamp_axis_pos(const struct daemon_state *state, enum motors_axis axis, long val) {
     long lo = 0, hi = 0;
-    if (axis_effective_bounds(state, axis, &lo, &hi)) {
+    if (axis_effective_bounds(state, axis, &lo, &hi) && lo <= hi) {
         if (val < lo) return lo;
         if (val > hi) return hi;
     }
     return val;
 }
 
-static void write_pos_file(const char *path, long pan, long tilt, long focus) {
-    if (!path || !*path) return;
+static bool write_pos_file(const char *path, long pan, long tilt, long focus) {
+    if (!path || !*path) return true;
     char tmp[512];
-    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) return;
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) return false;
     FILE *f = fopen(tmp, "w");
-    if (!f) return;
-    fprintf(f, "PAN_MS=%ld\nTILT_MS=%ld\nFOCUS_MS=%ld\n", pan, tilt, focus);
-    fclose(f);
-    (void)rename(tmp, path);
+    if (!f) return false;
+    int nw = fprintf(f, "PAN_MS=%ld\nTILT_MS=%ld\nFOCUS_MS=%ld\n", pan, tilt, focus);
+    int cr = fclose(f);
+    if (nw < 0 || cr != 0) {
+        unlink(tmp);
+        return false;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
 }
 
 static void pos_flush(struct daemon_state *state, bool persist) {
     long p = state->pos_ms[MOTORS_AXIS_PAN];
     long t = state->pos_ms[MOTORS_AXIS_TILT];
     long f = state->pos_ms[MOTORS_AXIS_FOCUS];
-    write_pos_file(state->pos_tmp_path, p, t, f);
+    (void)write_pos_file(state->pos_tmp_path, p, t, f);
     if (persist &&
         (!state->has_persisted_pos ||
          state->persisted_pos_ms[MOTORS_AXIS_PAN] != p ||
          state->persisted_pos_ms[MOTORS_AXIS_TILT] != t ||
          state->persisted_pos_ms[MOTORS_AXIS_FOCUS] != f)) {
-        write_pos_file(state->pos_etc_path, p, t, f);
-        state->persisted_pos_ms[MOTORS_AXIS_PAN] = p;
-        state->persisted_pos_ms[MOTORS_AXIS_TILT] = t;
-        state->persisted_pos_ms[MOTORS_AXIS_FOCUS] = f;
-        state->has_persisted_pos = true;
+        if (write_pos_file(state->pos_etc_path, p, t, f)) {
+            state->persisted_pos_ms[MOTORS_AXIS_PAN] = p;
+            state->persisted_pos_ms[MOTORS_AXIS_TILT] = t;
+            state->persisted_pos_ms[MOTORS_AXIS_FOCUS] = f;
+            state->has_persisted_pos = true;
+        }
     }
 }
 
@@ -407,9 +419,12 @@ static long axis_avail_ms(const struct daemon_state *state, enum motors_axis axi
     if (!axis_effective_bounds(state, axis, &lo, &hi)) {
         return -1; /* unbounded */
     }
-    long pos = state->pos_ms[axis];
-    long avail = (dir > 0) ? (hi - pos) : (pos - lo);
-    return avail > 0 ? avail : 0;
+    if (lo > hi) return 0; /* conflicting soft/hard layers */
+    long long pos = (long long)state->pos_ms[axis];
+    long long avail = (dir > 0) ? ((long long)hi - pos) : (pos - (long long)lo);
+    if (avail <= 0) return 0;
+    if (avail > (long long)LONG_MAX) return LONG_MAX;
+    return (long)avail;
 }
 
 static int send_client_packet(struct client *client, const char *text) {
@@ -908,8 +923,8 @@ static void handle_move(struct daemon_state *state, struct client *client,
         return;
     }
 
-    /* Integrate any active move before computing soft limits and starting next move. */
-    integrate_domain(state, bit, true);
+    /* Integrate elapsed progress without finishing so rejected moves don't drop tracking. */
+    integrate_domain(state, bit, false);
     int pdir = 0, tdir = 0, sdir = 0;
     if (is_pantilt) {
         double pscale = axis_speed_scale(state, MOTORS_AXIS_PAN, speed);
@@ -992,6 +1007,11 @@ static void handle_move(struct daemon_state *state, struct client *client,
         send_response(client, id, false, "%s", error[0] ? error : "driver move failed");
         return;
     }
+    uint32_t finish_bit = bit;
+    if (is_pantilt || axis == MOTORS_AXIS_PAN || axis == MOTORS_AXIS_TILT) {
+        finish_bit |= MOTORS_AXIS_BIT(MOTORS_AXIS_PAN) | MOTORS_AXIS_BIT(MOTORS_AXIS_TILT);
+    }
+    integrate_domain(state, finish_bit, true);
     uint64_t t_start = now_ms();
     if (is_pantilt) {
         state->axis_moving[MOTORS_AXIS_PAN] = true;
@@ -1162,6 +1182,17 @@ static void handle_set_limits(struct daemon_state *state, struct client *client,
         return;
     }
 
+    bool old_en[MOTORS_AXIS_COUNT];
+    long old_min[MOTORS_AXIS_COUNT], old_max[MOTORS_AXIS_COUNT];
+    bool old_hen[MOTORS_AXIS_COUNT];
+    long old_hmin[MOTORS_AXIS_COUNT], old_hmax[MOTORS_AXIS_COUNT];
+    memcpy(old_en, state->limit_enabled, sizeof(old_en));
+    memcpy(old_min, state->limit_min_ms, sizeof(old_min));
+    memcpy(old_max, state->limit_max_ms, sizeof(old_max));
+    memcpy(old_hen, state->hard_limit_enabled, sizeof(old_hen));
+    memcpy(old_hmin, state->hard_limit_min_ms, sizeof(old_hmin));
+    memcpy(old_hmax, state->hard_limit_max_ms, sizeof(old_hmax));
+
     state->limit_enabled[MOTORS_AXIS_PAN] = pan_en;
     state->limit_min_ms[MOTORS_AXIS_PAN] = pan_min;
     state->limit_max_ms[MOTORS_AXIS_PAN] = pan_max;
@@ -1176,6 +1207,12 @@ static void handle_set_limits(struct daemon_state *state, struct client *client,
     state->hard_limit_max_ms[MOTORS_AXIS_TILT] = hard_tilt_max;
 
     if (limits_save(state) != 0) {
+        memcpy(state->limit_enabled, old_en, sizeof(old_en));
+        memcpy(state->limit_min_ms, old_min, sizeof(old_min));
+        memcpy(state->limit_max_ms, old_max, sizeof(old_max));
+        memcpy(state->hard_limit_enabled, old_hen, sizeof(old_hen));
+        memcpy(state->hard_limit_min_ms, old_hmin, sizeof(old_hmin));
+        memcpy(state->hard_limit_max_ms, old_hmax, sizeof(old_hmax));
         send_response(client, id, false, "failed to save limits");
         return;
     }
@@ -1393,6 +1430,7 @@ static void recover_driver(struct daemon_state *state) {
             send_lease_revoked(client, lost, "driver_failure");
     }
     reap_driver(state);
+    integrate_domain(state, lost_axes, true);
     clear_domain(state, lost_axes, true);
     for (unsigned attempt = 0; attempt < DRIVER_RESTART_MAX; ++attempt) {
         if (attempt > 0) {
