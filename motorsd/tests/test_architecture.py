@@ -328,7 +328,10 @@ def run_test():
         bad_config.write_text("unknown=value\n", encoding="utf-8")
         failed = subprocess.run(
             [str(DAEMON), "--socket", str(socket_path), "--driver", str(DRIVER),
-             "--driver-config", str(bad_config)],
+             "--driver-config", str(bad_config),
+             "--pos-file", str(temp / "bad_pos.tmp"),
+             "--pos-persist-file", str(temp / "bad_pos.etc"),
+             "--limits-file", str(temp / "bad_limits.etc")],
             capture_output=True, text=True,
         )
         assert failed.returncode != 0, failed
