@@ -106,9 +106,12 @@ static int handle_request(int fd, FILE *trace, uint32_t *active,
     if (!strcmp(operation, "capabilities")) {
         struct json_object *reply = json_object_new_object();
         struct json_object *domains = json_object_new_array();
-        for (unsigned axis = 0; axis < MOTORS_AXIS_COUNT; ++axis)
+        struct json_object *speeds = json_object_new_array();
+        for (unsigned axis = 0; axis < MOTORS_AXIS_COUNT; ++axis) {
             json_object_array_add(domains,
                                   json_object_new_int((int)MOTORS_AXIS_BIT(axis)));
+            json_object_array_add(speeds, json_object_new_int(63));
+        }
         json_object_object_add(reply, "version",
                                json_object_new_int(MOTORS_DRIVER_PROTOCOL_VERSION));
         json_object_object_add(reply, "id", json_object_new_string(id));
@@ -116,6 +119,7 @@ static int handle_request(int fd, FILE *trace, uint32_t *active,
         json_object_object_add(reply, "name", json_object_new_string("mock"));
         json_object_object_add(reply, "axes", json_object_new_int(0x0f));
         json_object_object_add(reply, "stop_domains", domains);
+        json_object_object_add(reply, "default_speeds", speeds);
         json_object_object_add(reply, "raw", json_object_new_boolean(true));
         json_object_object_add(reply, "completed_mono_ms",
                                json_object_new_int64((int64_t)now_ms()));

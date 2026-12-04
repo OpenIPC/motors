@@ -91,7 +91,10 @@ def run_test():
 
         daemon = subprocess.Popen(
             [str(DAEMON), "--socket", str(socket_path), "--driver", str(DRIVER),
-             "--driver-config", str(config_path)],
+             "--driver-config", str(config_path),
+             "--pos-file", str(temp / "ptz_pos.tmp"),
+             "--pos-persist-file", str(temp / "ptz_pos.etc"),
+             "--limits-file", str(temp / "limits.etc")],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -548,7 +551,10 @@ def test_failed_driver_recovery():
 
         daemon = subprocess.Popen(
             [str(DAEMON), "--socket", str(socket_path), "--driver", str(wrapper_path),
-             "--driver-config", str(config_path)],
+             "--driver-config", str(config_path),
+             "--pos-file", str(temp / "ptz_pos.tmp"),
+             "--pos-persist-file", str(temp / "ptz_pos.etc"),
+             "--limits-file", str(temp / "limits.etc")],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -604,7 +610,10 @@ def test_pantilt_diagonal():
         config_path.write_text(f"trace={trace_path}\n", encoding="utf-8")
         daemon = subprocess.Popen(
             [str(DAEMON), "--socket", str(socket_path), "--driver", str(DRIVER),
-             "--driver-config", str(config_path)],
+             "--driver-config", str(config_path),
+             "--pos-file", str(temp / "ptz_pos.tmp"),
+             "--pos-persist-file", str(temp / "ptz_pos.etc"),
+             "--limits-file", str(temp / "limits.etc")],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -640,10 +649,146 @@ def test_pantilt_diagonal():
             daemon.wait(timeout=2)
 
 
+def test_position_and_limits():
+    with tempfile.TemporaryDirectory(prefix="motorsd-limits-test-") as directory:
+        temp = pathlib.Path(directory)
+        socket_path = temp / "motorsd.sock"
+        trace_path = temp / "driver.trace"
+        config_path = temp / "mock.conf"
+        pos_tmp = temp / "ptz_pos.tmp"
+        pos_etc = temp / "ptz_pos.etc"
+        lim_etc = temp / "limits.etc"
+        config_path.write_text(f"trace={trace_path}\n", encoding="utf-8")
+        daemon = subprocess.Popen(
+            [str(DAEMON), "--socket", str(socket_path), "--driver", str(DRIVER),
+             "--driver-config", str(config_path),
+             "--pos-file", str(pos_tmp),
+             "--pos-persist-file", str(pos_etc),
+             "--limits-file", str(lim_etc)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        client = None
+        try:
+            wait_for_daemon(daemon, socket_path)
+            client = Client(socket_path)
+            # 1. set_position / status round-trip + RAM vs persist separation
+            st = client.request({"version": 1, "id": "sp1", "op": "set_position",
+                                 "pan_ms": 100, "tilt_ms": -50, "focus_ms": 20})
+            expect(st)
+            assert st["pan_ms"] == 100 and st["tilt_ms"] == -50 and st["focus_ms"] == 20
+            assert st["pos_trusted"] is True
+            assert pos_tmp.exists() and not pos_etc.exists()
+            st_p = client.request({"version": 1, "id": "pp1", "op": "persist_position"})
+            expect(st_p)
+            assert pos_etc.exists()
+
+            # 2. set_limits rejects min > max
+            expect(client.request({"version": 1, "id": "lim-bad", "op": "set_limits",
+                                   "pan_enabled": True, "pan_min_ms": 500, "pan_max_ms": 100}),
+                   ok=False, error="invalid limits: min_ms > max_ms")
+
+            # 3. set_limits + move clamping + boundary rejection + diagonal fallback
+            expect(client.request({"version": 1, "id": "lim-ok", "op": "set_limits",
+                                   "pan_enabled": True, "pan_min_ms": -200, "pan_max_ms": 200,
+                                   "tilt_enabled": True, "tilt_min_ms": -200, "tilt_max_ms": 200}),
+                   ok=True)
+            expect(client.request({"version": 1, "id": "acq-p", "op": "acquire",
+                                   "role": "automation", "axis": "pan", "lease_ms": 4000}),
+                   state="acquired")
+            expect(client.request({"version": 1, "id": "acq-t", "op": "acquire",
+                                   "role": "automation", "axis": "tilt", "lease_ms": 4000}),
+                   state="acquired")
+            # Remaining pan right from 100 to 200 is 100ms; asking 500ms clamps to 100ms.
+            expect(client.request({"version": 1, "id": "mv-clamp", "op": "move",
+                                   "axis": "pan", "direction": "right", "duration_ms": 500}),
+                   state="start_sent")
+            assert any("MOVE axis=0 direction=right duration_ms=100" in line
+                       for line in read_lines(trace_path)), read_lines(trace_path)
+            wait_for(lambda: client.request({"version": 1, "id": "st-w", "op": "status"})["moving_axes"] == 0,
+                     "pan clamped move end")
+            # Now at pan=200: moving right rejects with "soft limit reached"
+            expect(client.request({"version": 1, "id": "mv-at-lim", "op": "move",
+                                   "axis": "pan", "direction": "right", "duration_ms": 100}),
+                   ok=False, error="soft limit reached")
+            # Diagonal upright from pan=200, tilt=-50 falls back to single-axis tilt up
+            expect(client.request({"version": 1, "id": "mv-diag-fb", "op": "move",
+                                   "axis": "pantilt", "direction": "upright", "duration_ms": 80}),
+                   state="start_sent")
+            assert any("MOVE axis=1 direction=up duration_ms=80" in line
+                       for line in read_lines(trace_path)), read_lines(trace_path)
+            wait_for(lambda: client.request({"version": 1, "id": "st-w2", "op": "status"})["moving_axes"] == 0,
+                     "tilt fallback end")
+
+            # 4. set_position mid-move integrates without losing/doubling pre-call travel
+            expect(client.request({"version": 1, "id": "mv-mid", "op": "move",
+                                   "axis": "pan", "direction": "left", "duration_ms": 200}),
+                   state="start_sent")
+            time.sleep(0.05)
+            sp_mid = client.request({"version": 1, "id": "sp-mid", "op": "set_position",
+                                     "pan_ms": 0})
+            expect(sp_mid)
+            wait_for(lambda: client.request({"version": 1, "id": "st-w3", "op": "status"})["moving_axes"] == 0,
+                     "mid-move set_position end")
+            st_after = client.request({"version": 1, "id": "st-after", "op": "status"})
+            assert -190 <= st_after["pan_ms"] <= -40, st_after
+
+            # 5. command marks pos_trusted=False
+            expect(client.request({"version": 1, "id": "rel-p", "op": "release", "axis": "pan"}),
+                   state="released")
+            expect(client.request({"version": 1, "id": "rel-t", "op": "release", "axis": "tilt"}),
+                   state="released")
+            expect(client.request({"version": 1, "id": "cmd1", "op": "command",
+                                   "name": "test.level", "value": 5}),
+                   state="command_sent")
+            assert client.request({"version": 1, "id": "st-un", "op": "status"})["pos_trusted"] is False
+        finally:
+            if client is not None:
+                client.close()
+            daemon.terminate()
+            daemon.wait(timeout=2)
+
+    # 6. Failed limits_save rolls back live limits
+    with tempfile.TemporaryDirectory(prefix="motorsd-limfail-test-") as directory:
+        temp = pathlib.Path(directory)
+        socket_path = temp / "motorsd.sock"
+        config_path = temp / "mock.conf"
+        config_path.write_text(f"trace={temp / 'driver2.trace'}\n", encoding="utf-8")
+        bad_lim = temp / "ro_dir" / "limits.etc"
+        (temp / "ro_dir").mkdir(mode=0o555)
+        daemon = subprocess.Popen(
+            [str(DAEMON), "--socket", str(socket_path), "--driver", str(DRIVER),
+             "--driver-config", str(config_path),
+             "--pos-file", str(temp / "ptz_pos.tmp"),
+             "--pos-persist-file", str(temp / "ptz_pos.etc"),
+             "--limits-file", str(bad_lim)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        client = None
+        try:
+            wait_for_daemon(daemon, socket_path)
+            client = Client(socket_path)
+            expect(client.request({"version": 1, "id": "lim-fail", "op": "set_limits",
+                                   "pan_enabled": True, "pan_min_ms": -100, "pan_max_ms": 100}),
+                   ok=False, error="failed to save limits")
+            st_rb = client.request({"version": 1, "id": "st-rb", "op": "status"})
+            assert st_rb["limits"]["pan_enabled"] is False, st_rb
+        finally:
+            if client is not None:
+                client.close()
+            daemon.terminate()
+            daemon.wait(timeout=2)
+            (temp / "ro_dir").chmod(0o755)
+
+
 if __name__ == "__main__":
     run_test()
     test_pelcod_driver()
     test_xiongmai_driver_telemetry()
     test_failed_driver_recovery()
     test_pantilt_diagonal()
+    test_position_and_limits()
     print("PASS: driver IPC, leases, preemption, telemetry, recovery, and raw access")

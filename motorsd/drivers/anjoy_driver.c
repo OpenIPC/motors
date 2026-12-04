@@ -315,14 +315,20 @@ static unsigned json_uint(struct json_object *object, const char *key,
 static int send_capabilities(const struct driver_state *state, const char *id) {
     struct json_object *reply = json_object_new_object();
     struct json_object *domains = json_object_new_array();
+    struct json_object *speeds = json_object_new_array();
     for (unsigned axis = 0; axis < MOTORS_AXIS_COUNT; ++axis)
         json_object_array_add(domains, json_object_new_int(ANJOY_ALL_AXES));
+    json_object_array_add(speeds, json_object_new_int((int)state->config.pan_speed));
+    json_object_array_add(speeds, json_object_new_int((int)state->config.tilt_speed));
+    json_object_array_add(speeds, json_object_new_int(63));
+    json_object_array_add(speeds, json_object_new_int(63));
     json_object_object_add(reply, "version", json_object_new_int(1));
     json_object_object_add(reply, "id", json_object_new_string(id));
     json_object_object_add(reply, "ok", json_object_new_boolean(true));
     json_object_object_add(reply, "name", json_object_new_string("anjoy"));
     json_object_object_add(reply, "axes", json_object_new_int(ANJOY_ALL_AXES));
     json_object_object_add(reply, "stop_domains", domains);
+    json_object_object_add(reply, "default_speeds", speeds);
     json_object_object_add(reply, "raw", json_object_new_boolean(true));
     json_object_object_add(reply, "settings", json_object_new_boolean(false));
     json_object_object_add(reply, "completed_mono_ms",

@@ -64,6 +64,7 @@ struct daemon_state {
     long pos_ms[MOTORS_AXIS_COUNT];
     long persisted_pos_ms[MOTORS_AXIS_COUNT];
     bool has_persisted_pos;
+    bool pos_trusted;
     bool axis_moving[MOTORS_AXIS_COUNT];
     int axis_dir[MOTORS_AXIS_COUNT];
     uint64_t axis_move_start_ms[MOTORS_AXIS_COUNT];
@@ -160,8 +161,17 @@ static int json_long(struct json_object *request, const char *key, long *result)
     if (!json_object_object_get_ex(request, key, &value) ||
         !json_object_is_type(value, json_type_int))
         return -1;
-    *result = (long)json_object_get_int64(value);
+    int64_t v = json_object_get_int64(value);
+    if (v < (int64_t)LONG_MIN || v > (int64_t)LONG_MAX) return -1;
+    *result = (long)v;
     return 0;
+}
+
+static int json_long_opt(struct json_object *request, const char *key, long *result, bool *present) {
+    struct json_object *value = NULL;
+    *present = json_object_object_get_ex(request, key, &value);
+    if (!*present) return 0;
+    return json_long(request, key, result);
 }
 
 static int json_bool_val(struct json_object *request, const char *key, bool *result) {
@@ -171,27 +181,6 @@ static int json_bool_val(struct json_object *request, const char *key, bool *res
         return -1;
     *result = json_object_get_boolean(value);
     return 0;
-}
-
-static void load_default_speeds(struct daemon_state *state) {
-    unsigned pt_def = !strcmp(state->caps.name, "anjoy") ? 20U
-                    : !strcmp(state->caps.name, "pelcod") ? 32U
-                                                          : 63U;
-    for (unsigned i = 0; i < MOTORS_AXIS_COUNT; ++i) state->default_speed[i] = 63U;
-    state->default_speed[MOTORS_AXIS_PAN] = pt_def;
-    state->default_speed[MOTORS_AXIS_TILT] = pt_def;
-    if (!state->driver_configuration || !*state->driver_configuration) return;
-    FILE *f = fopen(state->driver_configuration, "r");
-    if (!f) return;
-    char line[128];
-    while (fgets(line, sizeof(line), f)) {
-        unsigned v = 0;
-        if (sscanf(line, " pan_speed = %u", &v) == 1 && v >= 1 && v <= 63)
-            state->default_speed[MOTORS_AXIS_PAN] = v;
-        else if (sscanf(line, " tilt_speed = %u", &v) == 1 && v >= 1 && v <= 63)
-            state->default_speed[MOTORS_AXIS_TILT] = v;
-    }
-    fclose(f);
 }
 
 static double axis_speed_scale(const struct daemon_state *state, enum motors_axis axis, unsigned speed) {
@@ -254,8 +243,26 @@ static long clamp_axis_pos(const struct daemon_state *state, enum motors_axis ax
     return val;
 }
 
+static void ensure_parent_dir(const char *path) {
+    if (!path || !*path) return;
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (!slash || slash == dir) return;
+    *slash = '\0';
+    for (char *p = dir + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(dir, 0755);
+            *p = '/';
+        }
+    }
+    (void)mkdir(dir, 0755);
+}
+
 static bool write_pos_file(const char *path, long pan, long tilt, long focus) {
     if (!path || !*path) return true;
+    ensure_parent_dir(path);
     char tmp[512];
     if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) return false;
     FILE *f = fopen(tmp, "w");
@@ -273,7 +280,7 @@ static bool write_pos_file(const char *path, long pan, long tilt, long focus) {
     return true;
 }
 
-static void pos_flush(struct daemon_state *state, bool persist) {
+static bool pos_flush(struct daemon_state *state, bool persist) {
     long p = state->pos_ms[MOTORS_AXIS_PAN];
     long t = state->pos_ms[MOTORS_AXIS_TILT];
     long f = state->pos_ms[MOTORS_AXIS_FOCUS];
@@ -283,13 +290,13 @@ static void pos_flush(struct daemon_state *state, bool persist) {
          state->persisted_pos_ms[MOTORS_AXIS_PAN] != p ||
          state->persisted_pos_ms[MOTORS_AXIS_TILT] != t ||
          state->persisted_pos_ms[MOTORS_AXIS_FOCUS] != f)) {
-        if (write_pos_file(state->pos_etc_path, p, t, f)) {
-            state->persisted_pos_ms[MOTORS_AXIS_PAN] = p;
-            state->persisted_pos_ms[MOTORS_AXIS_TILT] = t;
-            state->persisted_pos_ms[MOTORS_AXIS_FOCUS] = f;
-            state->has_persisted_pos = true;
-        }
+        if (!write_pos_file(state->pos_etc_path, p, t, f)) return false;
+        state->persisted_pos_ms[MOTORS_AXIS_PAN] = p;
+        state->persisted_pos_ms[MOTORS_AXIS_TILT] = t;
+        state->persisted_pos_ms[MOTORS_AXIS_FOCUS] = f;
+        state->has_persisted_pos = true;
     }
+    return true;
 }
 
 static void pos_load(struct daemon_state *state) {
@@ -345,30 +352,39 @@ static void limits_load(struct daemon_state *state) {
 
 static int limits_save(const struct daemon_state *state) {
     if (!state->limits_etc_path || !*state->limits_etc_path) return 0;
+    ensure_parent_dir(state->limits_etc_path);
     char tmp[512];
     if (snprintf(tmp, sizeof(tmp), "%s.tmp", state->limits_etc_path) >= (int)sizeof(tmp))
         return -1;
     FILE *f = fopen(tmp, "w");
     if (!f) return -1;
-    fprintf(f,
-            "PAN_LIMIT_ENABLED=%d\nPAN_MIN_MS=%ld\nPAN_MAX_MS=%ld\n"
-            "TILT_LIMIT_ENABLED=%d\nTILT_MIN_MS=%ld\nTILT_MAX_MS=%ld\n"
-            "HARD_PAN_ENABLED=%d\nHARD_PAN_MIN_MS=%ld\nHARD_PAN_MAX_MS=%ld\n"
-            "HARD_TILT_ENABLED=%d\nHARD_TILT_MIN_MS=%ld\nHARD_TILT_MAX_MS=%ld\n",
-            state->limit_enabled[MOTORS_AXIS_PAN] ? 1 : 0,
-            state->limit_min_ms[MOTORS_AXIS_PAN],
-            state->limit_max_ms[MOTORS_AXIS_PAN],
-            state->limit_enabled[MOTORS_AXIS_TILT] ? 1 : 0,
-            state->limit_min_ms[MOTORS_AXIS_TILT],
-            state->limit_max_ms[MOTORS_AXIS_TILT],
-            state->hard_limit_enabled[MOTORS_AXIS_PAN] ? 1 : 0,
-            state->hard_limit_min_ms[MOTORS_AXIS_PAN],
-            state->hard_limit_max_ms[MOTORS_AXIS_PAN],
-            state->hard_limit_enabled[MOTORS_AXIS_TILT] ? 1 : 0,
-            state->hard_limit_min_ms[MOTORS_AXIS_TILT],
-            state->hard_limit_max_ms[MOTORS_AXIS_TILT]);
-    fclose(f);
-    return rename(tmp, state->limits_etc_path);
+    int nw = fprintf(f,
+                     "PAN_LIMIT_ENABLED=%d\nPAN_MIN_MS=%ld\nPAN_MAX_MS=%ld\n"
+                     "TILT_LIMIT_ENABLED=%d\nTILT_MIN_MS=%ld\nTILT_MAX_MS=%ld\n"
+                     "HARD_PAN_ENABLED=%d\nHARD_PAN_MIN_MS=%ld\nHARD_PAN_MAX_MS=%ld\n"
+                     "HARD_TILT_ENABLED=%d\nHARD_TILT_MIN_MS=%ld\nHARD_TILT_MAX_MS=%ld\n",
+                     state->limit_enabled[MOTORS_AXIS_PAN] ? 1 : 0,
+                     state->limit_min_ms[MOTORS_AXIS_PAN],
+                     state->limit_max_ms[MOTORS_AXIS_PAN],
+                     state->limit_enabled[MOTORS_AXIS_TILT] ? 1 : 0,
+                     state->limit_min_ms[MOTORS_AXIS_TILT],
+                     state->limit_max_ms[MOTORS_AXIS_TILT],
+                     state->hard_limit_enabled[MOTORS_AXIS_PAN] ? 1 : 0,
+                     state->hard_limit_min_ms[MOTORS_AXIS_PAN],
+                     state->hard_limit_max_ms[MOTORS_AXIS_PAN],
+                     state->hard_limit_enabled[MOTORS_AXIS_TILT] ? 1 : 0,
+                     state->hard_limit_min_ms[MOTORS_AXIS_TILT],
+                     state->hard_limit_max_ms[MOTORS_AXIS_TILT]);
+    int cr = fclose(f);
+    if (nw < 0 || cr != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    if (rename(tmp, state->limits_etc_path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
 }
 
 static bool integrate_axis(struct daemon_state *state, enum motors_axis axis,
@@ -411,7 +427,7 @@ static void integrate_domain(struct daemon_state *state, uint32_t domain, bool f
             }
         }
     }
-    if (changed) pos_flush(state, finish);
+    if (changed) (void)pos_flush(state, false);
 }
 
 static long axis_avail_ms(const struct daemon_state *state, enum motors_axis axis, int dir) {
@@ -762,6 +778,7 @@ static void handle_status(struct daemon_state *state, struct client *client,
         if (state->axis_moving[a]) moving_axes |= MOTORS_AXIS_BIT(a);
     }
     json_object_object_add(response, "moving_axes", json_object_new_int64(moving_axes));
+    json_object_object_add(response, "pos_trusted", json_object_new_boolean(state->pos_trusted));
 
     struct json_object *limits = json_object_new_object();
     json_object_object_add(limits, "pan_enabled",
@@ -1084,6 +1101,7 @@ static void handle_raw(struct daemon_state *state, struct client *client,
         send_response(client, id, false, "%s", error[0] ? error : "driver raw failed");
         return;
     }
+    state->pos_trusted = false;
     send_driver_success(client, id, "raw_sent", driver_reply);
     json_object_put(driver_reply);
 }
@@ -1132,22 +1150,68 @@ static void handle_command(struct daemon_state *state, struct client *client,
                       error[0] ? error : "driver command failed");
         return;
     }
+    state->pos_trusted = false;
     send_driver_success(client, id, "command_sent", driver_reply);
     json_object_put(driver_reply);
 }
 
 static void handle_set_position(struct daemon_state *state, struct client *client,
                                 struct json_object *request, const char *id) {
-    long v = 0;
-    if (json_long(request, "pan_ms", &v) == 0) state->pos_ms[MOTORS_AXIS_PAN] = v;
-    if (json_long(request, "tilt_ms", &v) == 0) state->pos_ms[MOTORS_AXIS_TILT] = v;
-    if (json_long(request, "focus_ms", &v) == 0) state->pos_ms[MOTORS_AXIS_FOCUS] = v;
-    pos_flush(state, true);
+    if (!role_authorized(client->fd, ROLE_SAFETY)) {
+        send_response(client, id, false, "unauthorized role");
+        return;
+    }
+    integrate_domain(state, (1U << MOTORS_AXIS_COUNT) - 1U, false);
+    long pv = 0, tv = 0, fv = 0;
+    bool hp = false, ht = false, hf = false, persist = false;
+    if (json_long_opt(request, "pan_ms", &pv, &hp) != 0 ||
+        json_long_opt(request, "tilt_ms", &tv, &ht) != 0 ||
+        json_long_opt(request, "focus_ms", &fv, &hf) != 0) {
+        send_response(client, id, false, "invalid position");
+        return;
+    }
+    (void)json_bool_val(request, "persist", &persist);
+    uint64_t now = now_ms();
+    if (hp) {
+        state->pos_ms[MOTORS_AXIS_PAN] = pv;
+        if (state->axis_moving[MOTORS_AXIS_PAN]) state->axis_move_start_ms[MOTORS_AXIS_PAN] = now;
+    }
+    if (ht) {
+        state->pos_ms[MOTORS_AXIS_TILT] = tv;
+        if (state->axis_moving[MOTORS_AXIS_TILT]) state->axis_move_start_ms[MOTORS_AXIS_TILT] = now;
+    }
+    if (hf) {
+        state->pos_ms[MOTORS_AXIS_FOCUS] = fv;
+        if (state->axis_moving[MOTORS_AXIS_FOCUS]) state->axis_move_start_ms[MOTORS_AXIS_FOCUS] = now;
+    }
+    state->pos_trusted = true;
+    if (!pos_flush(state, persist)) {
+        send_response(client, id, false, "failed to persist position");
+        return;
+    }
+    handle_status(state, client, id);
+}
+
+static void handle_persist_position(struct daemon_state *state, struct client *client,
+                                    const char *id) {
+    if (!role_authorized(client->fd, ROLE_SAFETY)) {
+        send_response(client, id, false, "unauthorized role");
+        return;
+    }
+    integrate_domain(state, (1U << MOTORS_AXIS_COUNT) - 1U, false);
+    if (!pos_flush(state, true)) {
+        send_response(client, id, false, "failed to persist position");
+        return;
+    }
     handle_status(state, client, id);
 }
 
 static void handle_set_limits(struct daemon_state *state, struct client *client,
                               struct json_object *request, const char *id) {
+    if (!role_authorized(client->fd, ROLE_SAFETY)) {
+        send_response(client, id, false, "unauthorized role");
+        return;
+    }
     bool pan_en = state->limit_enabled[MOTORS_AXIS_PAN];
     long pan_min = state->limit_min_ms[MOTORS_AXIS_PAN];
     long pan_max = state->limit_max_ms[MOTORS_AXIS_PAN];
@@ -1162,18 +1226,23 @@ static void handle_set_limits(struct daemon_state *state, struct client *client,
     long hard_tilt_min = state->hard_limit_min_ms[MOTORS_AXIS_TILT];
     long hard_tilt_max = state->hard_limit_max_ms[MOTORS_AXIS_TILT];
 
+    bool p1 = false, p2 = false, t1 = false, t2 = false;
+    bool hp1 = false, hp2 = false, ht1 = false, ht2 = false;
     (void)json_bool_val(request, "pan_enabled", &pan_en);
-    (void)json_long(request, "pan_min_ms", &pan_min);
-    (void)json_long(request, "pan_max_ms", &pan_max);
     (void)json_bool_val(request, "tilt_enabled", &tilt_en);
-    (void)json_long(request, "tilt_min_ms", &tilt_min);
-    (void)json_long(request, "tilt_max_ms", &tilt_max);
     (void)json_bool_val(request, "hard_pan_enabled", &hard_pan_en);
-    (void)json_long(request, "hard_pan_min_ms", &hard_pan_min);
-    (void)json_long(request, "hard_pan_max_ms", &hard_pan_max);
     (void)json_bool_val(request, "hard_tilt_enabled", &hard_tilt_en);
-    (void)json_long(request, "hard_tilt_min_ms", &hard_tilt_min);
-    (void)json_long(request, "hard_tilt_max_ms", &hard_tilt_max);
+    if (json_long_opt(request, "pan_min_ms", &pan_min, &p1) != 0 ||
+        json_long_opt(request, "pan_max_ms", &pan_max, &p2) != 0 ||
+        json_long_opt(request, "tilt_min_ms", &tilt_min, &t1) != 0 ||
+        json_long_opt(request, "tilt_max_ms", &tilt_max, &t2) != 0 ||
+        json_long_opt(request, "hard_pan_min_ms", &hard_pan_min, &hp1) != 0 ||
+        json_long_opt(request, "hard_pan_max_ms", &hard_pan_max, &hp2) != 0 ||
+        json_long_opt(request, "hard_tilt_min_ms", &hard_tilt_min, &ht1) != 0 ||
+        json_long_opt(request, "hard_tilt_max_ms", &hard_tilt_max, &ht2) != 0) {
+        send_response(client, id, false, "invalid limits: value out of range");
+        return;
+    }
 
     if ((pan_en && pan_min > pan_max) || (tilt_en && tilt_min > tilt_max) ||
         (hard_pan_en && hard_pan_min > hard_pan_max) ||
@@ -1239,6 +1308,8 @@ static void handle_request(struct daemon_state *state, struct client *client,
         handle_status(state, client, id);
     } else if (!strcmp(operation, "set_position")) {
         handle_set_position(state, client, request, id);
+    } else if (!strcmp(operation, "persist_position")) {
+        handle_persist_position(state, client, id);
     } else if (!strcmp(operation, "set_limits")) {
         handle_set_limits(state, client, request, id);
     } else if (!state->driver_ready) {
@@ -1382,11 +1453,22 @@ static int start_driver(struct daemon_state *state, const char *path,
              json_object_get_string(name));
     state->caps.axes = (uint32_t)json_object_get_int64(axes);
     state->caps.supports_raw = json_object_get_boolean(raw);
-    for (unsigned axis = 0; axis < MOTORS_AXIS_COUNT; ++axis)
+    for (unsigned axis = 0; axis < MOTORS_AXIS_COUNT; ++axis) {
         state->caps.stop_domain[axis] = (uint32_t)json_object_get_int64(
             json_object_array_get_idx(domains, axis));
+        state->default_speed[axis] = 63U;
+    }
+    struct json_object *speeds = NULL;
+    if (json_object_object_get_ex(reply, "default_speeds", &speeds) &&
+        json_object_is_type(speeds, json_type_array)) {
+        size_t n = (size_t)json_object_array_length(speeds);
+        if (n > MOTORS_AXIS_COUNT) n = MOTORS_AXIS_COUNT;
+        for (size_t axis = 0; axis < n; ++axis) {
+            int64_t sp = json_object_get_int64(json_object_array_get_idx(speeds, (int)axis));
+            if (sp >= 1 && sp <= 63) state->default_speed[axis] = (unsigned)sp;
+        }
+    }
     json_object_put(reply);
-    load_default_speeds(state);
     state->driver_ready = true;
     return 0;
 }
@@ -1475,6 +1557,8 @@ static int open_server(struct daemon_state *state) {
 }
 
 static void shutdown_daemon(struct daemon_state *state) {
+    integrate_domain(state, (1U << MOTORS_AXIS_COUNT) - 1U, true);
+    (void)pos_flush(state, true);
     for (unsigned i = 0; i < CLIENT_MAX; ++i) close_client(state, &state->clients[i]);
     if (state->server >= 0) close(state->server);
     if (state->socket_path[0]) unlink(state->socket_path);
@@ -1505,6 +1589,7 @@ int main(int argc, char **argv) {
     state.server = -1;
     state.driver_fd = -1;
     state.driver_pid = -1;
+    state.pos_trusted = true;
     state.pos_tmp_path = getenv("MOTORSD_POS_TMP") ? getenv("MOTORSD_POS_TMP") : PTZ_POS_TMP_DEFAULT;
     state.pos_etc_path = getenv("MOTORSD_POS_ETC") ? getenv("MOTORSD_POS_ETC") : PTZ_POS_ETC_DEFAULT;
     state.limits_etc_path = getenv("MOTORSD_LIMITS_ETC") ? getenv("MOTORSD_LIMITS_ETC") : PTZ_LIMITS_ETC_DEFAULT;

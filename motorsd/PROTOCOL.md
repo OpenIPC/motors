@@ -180,3 +180,47 @@ description:
 
 The driver validates the command again and converts it to the device protocol.
 Drivers that have no controller settings can reject `describe`.
+
+Note: `command` and `raw` can move the motor without going through `move`,
+which sets `pos_trusted` to `false` in `status` until a client re-anchors
+with `set_position`.
+
+## Position tracking and end-stop limits
+
+`motorsd` integrates dead-reckoned pan, tilt, and focus positions (`pan_ms`,
+`tilt_ms`, `focus_ms`) scaled by each axis's speed relative to the driver's
+`default_speeds` capability. Live state is written to `--pos-file` (default
+`/tmp/ptz_pos.conf`), and persisted to `--pos-persist-file` (default
+`/etc/ptz_pos.conf`) only on `persist_position`, `set_position` with
+`"persist":true`, or clean daemon shutdown.
+
+`status` includes:
+- `pan_ms`, `tilt_ms`, `focus_ms` (integers)
+- `moving_axes` (bitmask of currently moving axes)
+- `pos_trusted` (boolean; cleared on `raw`/`command`, restored on `set_position`)
+- `limits`: `{pan_enabled, pan_min_ms, pan_max_ms, tilt_enabled, tilt_min_ms, tilt_max_ms, hard_pan_enabled, hard_pan_min_ms, hard_pan_max_ms, hard_tilt_enabled, hard_tilt_min_ms, hard_tilt_max_ms}`
+
+`set_position` (requires root / daemon UID via `SO_PEERCRED`) integrates any
+active move first and updates `pan_ms`, `tilt_ms`, and/or `focus_ms` (pass
+`"persist":true` to also write flash):
+
+```json
+{"version":1,"id":"sp","op":"set_position","pan_ms":0,"tilt_ms":0,"persist":true}
+```
+
+`persist_position` (same `SO_PEERCRED` check) flushes the current position to
+`--pos-persist-file`:
+
+```json
+{"version":1,"id":"pp","op":"persist_position"}
+```
+
+`set_limits` (same `SO_PEERCRED` check) updates Soft (`pan_*`/`tilt_*`) and/or
+Hard (`hard_pan_*`/`hard_tilt_*`) software end-stop bounds and saves them to
+`--limits-file` (default `/etc/motorsd/limits.conf`). Enabled bounds must
+satisfy `min_ms <= max_ms`; moves clamp to the intersection of active Soft and
+Hard bounds and reject zero-travel boundary moves with `"soft limit reached"`.
+
+```json
+{"version":1,"id":"sl","op":"set_limits","pan_enabled":true,"pan_min_ms":-5000,"pan_max_ms":5000}
+```
