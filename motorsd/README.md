@@ -43,6 +43,17 @@ build/motorsd \
   --driver-config ../pelcodtui/cameras/p35-hieasy.conf
 ```
 
+Optional state-file flags (also configurable via `MOTORSD_POS_TMP`,
+`MOTORSD_POS_ETC`, and `MOTORSD_LIMITS_ETC`):
+- `--pos-file PATH` (default `/tmp/ptz_pos.conf`): live RAM position file
+- `--pos-persist-file PATH` (default `/etc/ptz_pos.conf`): flash-persisted position file
+- `--limits-file PATH` (default `/etc/motorsd/limits.conf`): Soft/Hard limits file
+
+Note on speed scaling: `motorsd` scales elapsed duration linearly by
+`speed / default_speed` (using `default_speeds` from driver `capabilities`).
+On heads with non-linear speed curves (such as Anjoy at high speeds), keeping
+repeatable preset/limit moves at the driver's baseline speed avoids drift.
+
 The selected driver reads and validates its configuration. `motorsd` does not
 interpret hardware-specific values.
 

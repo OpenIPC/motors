@@ -82,6 +82,10 @@ The driver response describes its name, axes, stop domains, and raw access:
 `stop_domains` contains one bit mask for each axis. The mask tells `motorsd`
 which movements one stop operation can end together.
 
+Drivers can also include `"default_speeds":[pan,tilt,zoom,focus]` (values
+`1..63`, defaulting to `63` when omitted) so `motorsd` knows the baseline speed
+used when a `move` omits `speed`.
+
 For example, the Pelco-D driver reports one shared domain for pan, tilt, zoom,
 and focus. A driver with independent axes can report one bit for each axis.
 
