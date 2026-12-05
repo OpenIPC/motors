@@ -758,8 +758,9 @@ def test_position_and_limits():
         socket_path = temp / "motorsd.sock"
         config_path = temp / "mock.conf"
         config_path.write_text(f"trace={temp / 'driver2.trace'}\n", encoding="utf-8")
-        bad_lim = temp / "ro_dir" / "limits.etc"
-        (temp / "ro_dir").mkdir(mode=0o555)
+        blocker = temp / "not_a_dir"
+        blocker.write_text("", encoding="utf-8")
+        bad_lim = blocker / "limits.etc"
         daemon = subprocess.Popen(
             [str(DAEMON), "--socket", str(socket_path), "--driver", str(DRIVER),
              "--driver-config", str(config_path),
@@ -784,7 +785,6 @@ def test_position_and_limits():
                 client.close()
             daemon.terminate()
             daemon.wait(timeout=2)
-            (temp / "ro_dir").chmod(0o755)
 
 
 if __name__ == "__main__":
