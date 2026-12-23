@@ -37,6 +37,13 @@ the WebUI and follows majestic's day/night with the IR-cut. Protocol, step
 table and IR-cut polarity were read from the stock `XmMotor.ko`, `libXmDvr`
 and app.
 
+## Dahua MS41909 zoom/focus
+
+[`ms41909-lens`](ms41909-lens/) drives the motorized 2.8-12 mm lens of the Dahua
+IPC-HFW4431R-Z / IPC-HFW5431R-Z (HiSilicon Hi3516DV100) through its MS41909
+over SPI and memory-mapped GPIO, with focus following zoom along the lens'
+tracking curve.
+
 ## Bit-banged Pelco-D sender (HI3516D_N81820)
 
 [`pelco-bb`](pelco-bb/) sends Pelco-D frames on the Xiongmai HI3516D_N81820's
