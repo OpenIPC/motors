@@ -134,7 +134,7 @@ jobs:
           }
 
           # ARM targets: Xiongmai, HiSilicon, and SigmaStar SoCs.
-          for t in xm-kmotor xm-uart camhi-motor i2c-motor zenointel-sd2n4g ms41908-lens pelco-bb xm-mx2208a; do
+          for t in xm-kmotor xm-uart camhi-motor i2c-motor zenointel-sd2n4g ms41908-lens ms41909-lens pelco-bb xm-mx2208a; do
             build arm-linux-gnueabihf-gcc "$t" "$t/main.c"
           done
           # Both of these link pow(); glibc keeps it in libm (the musl
@@ -163,6 +163,15 @@ jobs:
           else
             echo "FAIL  xm-mx2208a (native tests)"
             echo "::error::xm-mx2208a failed to build or test"
+            rc=1
+          fi
+
+          # ms41909-lens moves a simulated lens and checks the position it reports.
+          if make -C ms41909-lens test; then
+            echo "PASS  ms41909-lens (native tests)"
+          else
+            echo "FAIL  ms41909-lens (native tests)"
+            echo "::error::ms41909-lens failed to build or test"
             rc=1
           fi
 
